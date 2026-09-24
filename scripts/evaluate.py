@@ -20,7 +20,7 @@ def main() -> None:
     args = ap.parse_args()
 
     # TODO(student, Week 2): implement.
-    # - Greedy decoding; parse outputs with ``video_raft.prompt.parse_output``.
+    # - Greedy decoding; parse outputs with ``video_raft.examples.parse_output``.
     # - Write per-question predictions to <out>/predictions.jsonl.
     # - Write <out>/summary.json: QA accuracy, evidence P/R/F1, broken down by number of
     #   candidates and gold present/absent (``video_raft.metrics``).

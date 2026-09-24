@@ -1,13 +1,18 @@
 import pytest
 
-from video_raft.evidence_pool import attach_timed_text, load_pool, parse_srt, save_pool
-from video_raft.schema import TimeSpan
-from video_raft.segmentation import (
+from video_raft.data import (
+    TimeSpan,
+    attach_timed_text,
     format_timestamp,
+    load_lvbench,
+    load_pool,
     map_gold_clips,
+    parse_srt,
     parse_time_range,
     parse_timestamp,
+    save_pool,
     segment_video,
+    split_options,
     temporal_iou,
 )
 
@@ -26,6 +31,14 @@ def test_segment_video_last_clip_truncated():
     cs = segment_video("v", 65.0, 30.0)
     assert [(c.span.start, c.span.end) for c in cs] == [(0, 30), (30, 60), (60, 65)]
     assert cs[0].clip_id == "v_clip_0000"
+
+
+def test_pool_roundtrip(tmp_path, clips):
+    clips[1].asr = "bye"
+    save_pool({"q01CUy_gwdU": clips}, tmp_path / "pool.jsonl")
+    pool = load_pool(tmp_path / "pool.jsonl")
+    assert pool["q01CUy_gwdU"][1].asr == "bye"
+    assert pool["q01CUy_gwdU"][1].span == clips[1].span
 
 
 def test_temporal_iou():
@@ -50,9 +63,15 @@ def test_srt_attach(clips):
     assert clips[0].asr == "hello there" and clips[1].asr == "bye"
 
 
-def test_pool_roundtrip(tmp_path, clips):
-    clips[1].asr = "bye"
-    save_pool({"q01CUy_gwdU": clips}, tmp_path / "pool.jsonl")
-    pool = load_pool(tmp_path / "pool.jsonl")
-    assert pool["q01CUy_gwdU"][1].asr == "bye"
-    assert pool["q01CUy_gwdU"][1].span == clips[1].span
+def test_split_options():
+    stem, opts = split_options("Q?\n(A) x y\n(B) z")
+    assert stem == "Q?" and opts == ["A. x y", "B. z"]
+
+
+def test_load_lvbench(lvbench_meta):
+    samples, durations = load_lvbench(lvbench_meta)
+    assert durations == {"q01CUy_gwdU": 480.0}
+    s = samples[0]
+    assert s.uid == "115" and s.answer == "C" and len(s.options) == 4
+    assert s.gold_spans[0].start == 172 and s.gold_spans[0].end == 188
+    assert samples[1].answer == "A"

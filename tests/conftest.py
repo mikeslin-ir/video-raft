@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from video_raft.segmentation import segment_video
+from video_raft.data import segment_video
 
 LVBENCH_VIDEO = {
     "key": "q01CUy_gwdU",

@@ -1,9 +1,9 @@
 """LoRA SFT of a 7B-scale LLM on Video-RAFT JSONL (proposal §10, §17).
 
-Input rows are produced by ``scripts/build_raft_data.py`` (see ``Example.to_dict``).
+Input rows are produced by ``scripts/prepare_data.py`` (see ``Example.to_dict``).
 
 Example:
-    accelerate launch scripts/train_lora.py \
+    accelerate launch scripts/train.py \
         --train data/raft/lvbench_temporal_retriever/train.jsonl \
         --model Qwen/Qwen2.5-7B-Instruct \
         --out checkpoints/lvbench_temporal_retriever

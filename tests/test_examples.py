@@ -2,25 +2,16 @@ import numpy as np
 import pytest
 from conftest import KeywordEncoder
 
-from video_raft.build import BuildConfig, iter_eval_examples, iter_train_examples, video_split
-from video_raft.data import load_lvbench, split_options
+from video_raft.data import load_lvbench
+from video_raft.examples import (
+    BuildConfig,
+    build_example,
+    iter_eval_examples,
+    iter_train_examples,
+    parse_output,
+)
 from video_raft.metrics import evidence_prf, recall_at_k, summarize
-from video_raft.prompt import build_example, parse_output
 from video_raft.retrieval import EmbeddingRetriever, top_k
-
-
-def test_split_options():
-    stem, opts = split_options("Q?\n(A) x y\n(B) z")
-    assert stem == "Q?" and opts == ["A. x y", "B. z"]
-
-
-def test_load_lvbench(lvbench_meta):
-    samples, durations = load_lvbench(lvbench_meta)
-    assert durations == {"q01CUy_gwdU": 480.0}
-    s = samples[0]
-    assert s.uid == "115" and s.answer == "C" and len(s.options) == 4
-    assert s.gold_spans[0].start == 172 and s.gold_spans[0].end == 188
-    assert samples[1].answer == "A"
 
 
 def test_prompt_and_parse(lvbench_meta, clips):
@@ -67,4 +58,3 @@ def test_end_to_end_build(lvbench_meta, clips):
         assert len(ex.clip_ids) == 6 and ex.gold_labels
     evals = list(iter_eval_examples(samples, pool, retriever, cfg))
     assert all(len(ex.clip_ids) == 4 for ex in evals)
-    assert video_split("q01CUy_gwdU") in {"train", "test"}

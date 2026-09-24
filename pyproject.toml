@@ -8,33 +8,21 @@ version = "0.1.0"
 description = "Retrieval-augmented fine-tuning with temporal and retriever-aware hard negatives for long-video QA"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-    "numpy>=1.24",
-    "pyyaml>=6.0",
-    "tqdm>=4.66",
-]
+dependencies = ["numpy>=1.24", "pyyaml>=6.0"]
 
 [project.optional-dependencies]
-retrieval = [
-    "sentence-transformers>=3.0",
-]
-faiss = [
-    "faiss-cpu>=1.8",
-]
+dev = ["pytest>=8.0", "ruff>=0.5"]
 train = [
+    "sentence-transformers>=3.0",
     "torch>=2.3",
     "transformers>=4.45",
     "peft>=0.12",
     "datasets>=2.20",
     "accelerate>=0.33",
 ]
-dev = [
-    "pytest>=8.0",
-    "ruff>=0.5",
-]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+include = ["video_raft*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from video_raft.schema import Clip
+from video_raft.data import Clip
 
 STRATEGIES = ("random", "temporal", "semantic", "retriever", "combined")
 

@@ -8,7 +8,7 @@ from typing import Protocol
 
 import numpy as np
 
-from video_raft.schema import Clip
+from video_raft.data import Clip
 
 Encoder = Callable[[Sequence[str]], np.ndarray]
 

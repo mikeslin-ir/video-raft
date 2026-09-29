@@ -20,3 +20,10 @@ venv/
 *.npy
 *.pt
 *.safetensors
+
+# Local software checks
+/tests/
+
+# Local documentation
+/README.md
+/requirements.txt

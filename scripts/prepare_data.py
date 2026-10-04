@@ -667,7 +667,9 @@ def sample_negatives(samples, pool, retrieved, args):
     """Sample negatives that fill fixed-size RAFT training evidence sets."""
     if args.num_evidence <= 0:
         raise ValueError(f"--num-evidence must be positive, got {args.num_evidence}")
-    if args.example_mode not in {"random-negative", "retriever-aware"}:
+    if args.example_mode not in {
+        "random-negative", "retriever-aware", "temporal-negative"
+    }:
         raise ValueError(
             f"Negative sampling is unsupported for mode {args.example_mode!r}"
         )
@@ -697,7 +699,7 @@ def sample_negatives(samples, pool, retrieved, args):
             ).digest()
             rng = random.Random(int.from_bytes(seed[:8], "big"))
             selected = rng.sample(candidates, count) if len(candidates) >= count else []
-        else:
+        elif args.example_mode == "retriever-aware":
             retrieved_candidates = retrieved.get(sample["uid"])
             if retrieved_candidates is None:
                 raise KeyError(
@@ -711,6 +713,53 @@ def sample_negatives(samples, pool, retrieved, args):
                     continue
                 seen.add(clip_id)
                 candidates.append(candidate)
+            selected = candidates[:count]
+        else:
+            video_clips = pool.get(sample["video_id"], [])
+            clips_by_id = {
+                str(clip["clip_id"]): clip for clip in video_clips
+            }
+            try:
+                gold_clips = [clips_by_id[clip_id] for clip_id in gold_clip_ids]
+            except KeyError as exc:
+                raise KeyError(
+                    f"Gold clip {exc.args[0]!r} for question {sample['uid']!r} "
+                    "is missing from the evidence pool"
+                ) from exc
+
+            candidates = []
+            for clip in video_clips:
+                clip_id = str(clip["clip_id"])
+                if clip_id in gold_set:
+                    continue
+                clip_start, clip_end = (
+                    float(clip["start_time"]), float(clip["end_time"])
+                )
+                clip_center = (clip_start + clip_end) / 2
+                distances = []
+                for gold_clip in gold_clips:
+                    gold_start, gold_end = (
+                        float(gold_clip["start_time"]),
+                        float(gold_clip["end_time"]),
+                    )
+                    center_distance = abs(
+                        clip_center - (gold_start + gold_end) / 2
+                    )
+                    distances.append(
+                        (center_distance, str(gold_clip["clip_id"]))
+                    )
+                temporal_distance, matched_gold_clip_id = min(distances)
+                candidates.append({
+                    "clip_id": clip_id,
+                    "negative_type": "temporal",
+                    "temporal_distance_seconds": temporal_distance,
+                    "matched_gold_clip_id": matched_gold_clip_id,
+                    "_clip_index": int(clip["clip_index"]),
+                })
+            candidates.sort(key=lambda candidate: (
+                candidate["temporal_distance_seconds"], candidate["_clip_index"],
+                candidate["clip_id"],
+            ))
             selected = candidates[:count]
 
         if len(candidates) < count:
@@ -754,7 +803,7 @@ def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
 def write_examples(samples, pool, retrieved, negatives, args):
     """Write answer-only SFT or negative-augmented RAFT examples."""
     if args.example_mode not in {
-        "answer-only", "random-negative", "retriever-aware"
+        "answer-only", "random-negative", "retriever-aware", "temporal-negative"
     }:
         raise NotImplementedError(f"Unsupported example mode: {args.example_mode!r}")
     answer_only = args.example_mode == "answer-only"
@@ -802,10 +851,7 @@ def write_examples(samples, pool, retrieved, negatives, args):
             ]
             candidate_items = list(dict.fromkeys(candidate_items))
             candidate_items += [
-                (
-                    str(candidate["clip_id"]),
-                    candidate if "rank" in candidate and "score" in candidate else None,
-                )
+                (str(candidate["clip_id"]), candidate)
                 for candidate in negative_candidates
             ]
             if len(candidate_items) != args.num_evidence:
@@ -838,8 +884,17 @@ def write_examples(samples, pool, retrieved, negatives, args):
                 "is_gold": clip_id in gold_clip_ids,
             }
             if candidate is not None:
-                evidence_record["retrieval_rank"] = int(candidate["rank"])
-                evidence_record["retrieval_score"] = float(candidate["score"])
+                if "rank" in candidate and "score" in candidate:
+                    evidence_record["retrieval_rank"] = int(candidate["rank"])
+                    evidence_record["retrieval_score"] = float(candidate["score"])
+                if "temporal_distance_seconds" in candidate:
+                    evidence_record["negative_type"] = "temporal"
+                    evidence_record["temporal_distance_seconds"] = float(
+                        candidate["temporal_distance_seconds"]
+                    )
+                    evidence_record["matched_gold_clip_id"] = str(
+                        candidate["matched_gold_clip_id"]
+                    )
             evidence.append(evidence_record)
             evidence_blocks.append(f"[{evidence_id} | {timestamp}]\n{caption}")
         if not evidence:
@@ -931,10 +986,11 @@ def main() -> None:
     ap.add_argument("--embedding-max-length", type=int, default=8192)
     ap.add_argument("--retrieval-instruction", default=DEFAULT_RETRIEVAL_INSTRUCTION)
     ap.add_argument("--example-mode", default="answer-only",
-                    choices=["answer-only", "random-negative", "retriever-aware"],
+                    choices=["answer-only", "random-negative", "retriever-aware",
+                             "temporal-negative"],
                     help="answer-only supervises the answer over retrieved evidence; "
-                         "RAFT modes train evidence selection using gold plus random or "
-                         "retriever-ranked negative evidence")
+                         "RAFT modes train evidence selection using gold plus random, "
+                         "retriever-ranked, or temporally close negative evidence")
     ap.add_argument("--num-evidence", type=int, default=8,
                     help="fixed evidence count for negative-augmented RAFT examples")
     ap.add_argument("--seed", type=int, default=0)

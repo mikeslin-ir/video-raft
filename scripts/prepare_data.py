@@ -664,9 +664,13 @@ def retrieve(samples, pool, args):
 
 
 def sample_negatives(samples, pool, retrieved, args):
-    """Sample same-video random negatives for fixed-size RAFT training sets."""
+    """Sample negatives that fill fixed-size RAFT training evidence sets."""
     if args.num_evidence <= 0:
         raise ValueError(f"--num-evidence must be positive, got {args.num_evidence}")
+    if args.example_mode not in {"random-negative", "retriever-aware"}:
+        raise ValueError(
+            f"Negative sampling is unsupported for mode {args.example_mode!r}"
+        )
 
     negatives = {}
     for sample in samples:
@@ -681,24 +685,42 @@ def sample_negatives(samples, pool, retrieved, args):
             )
 
         gold_set = set(gold_clip_ids)
-        candidates = [
-            str(clip["clip_id"])
-            for clip in pool.get(sample["video_id"], [])
-            if str(clip["clip_id"]) not in gold_set
-        ]
         count = args.num_evidence - len(gold_clip_ids)
+        if args.example_mode == "random-negative":
+            candidates = [
+                {"clip_id": str(clip["clip_id"])}
+                for clip in pool.get(sample["video_id"], [])
+                if str(clip["clip_id"]) not in gold_set
+            ]
+            seed = hashlib.sha256(
+                f"{args.seed}:{sample['uid']}:random-negatives".encode()
+            ).digest()
+            rng = random.Random(int.from_bytes(seed[:8], "big"))
+            selected = rng.sample(candidates, count) if len(candidates) >= count else []
+        else:
+            retrieved_candidates = retrieved.get(sample["uid"])
+            if retrieved_candidates is None:
+                raise KeyError(
+                    f"No retrieved candidates for question {sample['uid']!r}"
+                )
+            candidates = []
+            seen = set()
+            for candidate in retrieved_candidates:
+                clip_id = str(candidate["clip_id"])
+                if clip_id in gold_set or clip_id in seen:
+                    continue
+                seen.add(clip_id)
+                candidates.append(candidate)
+            selected = candidates[:count]
+
         if len(candidates) < count:
             raise ValueError(
-                f"Question {sample['uid']!r} needs {count} random negatives to reach "
-                f"{args.num_evidence} evidence clips, but its video has only "
-                f"{len(candidates)} non-gold clips"
+                f"Question {sample['uid']!r} needs {count} {args.example_mode} "
+                "negatives to reach "
+                f"{args.num_evidence} evidence clips, but only {len(candidates)} "
+                "eligible candidates are available"
             )
-
-        seed = hashlib.sha256(
-            f"{args.seed}:{sample['uid']}:random-negatives".encode()
-        ).digest()
-        rng = random.Random(int.from_bytes(seed[:8], "big"))
-        negatives[sample["uid"]] = rng.sample(candidates, count)
+        negatives[sample["uid"]] = selected
     return negatives
 
 
@@ -730,13 +752,16 @@ def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
 
 
 def write_examples(samples, pool, retrieved, negatives, args):
-    """Write answer-only SFT or random-negative RAFT examples."""
-    if args.example_mode not in {"answer-only", "random-negative"}:
+    """Write answer-only SFT or negative-augmented RAFT examples."""
+    if args.example_mode not in {
+        "answer-only", "random-negative", "retriever-aware"
+    }:
         raise NotImplementedError(f"Unsupported example mode: {args.example_mode!r}")
+    answer_only = args.example_mode == "answer-only"
     if retrieved is None:
         raise ValueError(f"{args.example_mode} examples require retrieved candidates")
-    if args.example_mode == "random-negative" and negatives is None:
-        raise ValueError("random-negative examples require sampled negatives")
+    if not answer_only and negatives is None:
+        raise ValueError(f"{args.example_mode} examples require sampled negatives")
 
     captions = _load_captions(args)
     clips_by_id = {
@@ -744,7 +769,6 @@ def write_examples(samples, pool, retrieved, negatives, args):
         for video_clips in pool.values()
         for clip in video_clips
     }
-    answer_only = args.example_mode == "answer-only"
     system_prompt = (
         "Answer the multiple-choice video question using the candidate evidence. "
         + ("Output only `Answer: <option>`." if answer_only else
@@ -761,7 +785,8 @@ def write_examples(samples, pool, retrieved, negatives, args):
             if not answer_only and len(candidates) < args.num_evidence:
                 raise ValueError(
                     f"Question {sample['uid']!r} has only {len(candidates)} retrieved "
-                    f"candidates; random-negative test examples require {args.num_evidence}"
+                    f"candidates; {args.example_mode} test examples require "
+                    f"{args.num_evidence}"
                 )
             if not answer_only:
                 candidates = candidates[:args.num_evidence]
@@ -769,14 +794,20 @@ def write_examples(samples, pool, retrieved, negatives, args):
                 (str(candidate["clip_id"]), candidate) for candidate in candidates
             ]
         else:
-            negative_clip_ids = negatives.get(sample["uid"])
-            if negative_clip_ids is None:
-                raise KeyError(f"No random negatives for question {sample['uid']!r}")
+            negative_candidates = negatives.get(sample["uid"])
+            if negative_candidates is None:
+                raise KeyError(f"No negatives for question {sample['uid']!r}")
             candidate_items = [
                 (clip_id, None) for clip_id in sample["gold_clip_ids"]
             ]
             candidate_items = list(dict.fromkeys(candidate_items))
-            candidate_items += [(clip_id, None) for clip_id in negative_clip_ids]
+            candidate_items += [
+                (
+                    str(candidate["clip_id"]),
+                    candidate if "rank" in candidate and "score" in candidate else None,
+                )
+                for candidate in negative_candidates
+            ]
             if len(candidate_items) != args.num_evidence:
                 raise AssertionError(
                     f"Question {sample['uid']!r} has {len(candidate_items)} evidence "
@@ -900,11 +931,12 @@ def main() -> None:
     ap.add_argument("--embedding-max-length", type=int, default=8192)
     ap.add_argument("--retrieval-instruction", default=DEFAULT_RETRIEVAL_INSTRUCTION)
     ap.add_argument("--example-mode", default="answer-only",
-                    choices=["answer-only", "random-negative"],
+                    choices=["answer-only", "random-negative", "retriever-aware"],
                     help="answer-only supervises the answer over retrieved evidence; "
-                         "random-negative trains evidence selection using gold plus random evidence")
+                         "RAFT modes train evidence selection using gold plus random or "
+                         "retriever-ranked negative evidence")
     ap.add_argument("--num-evidence", type=int, default=8,
-                    help="fixed evidence count for random-negative RAFT examples")
+                    help="fixed evidence count for negative-augmented RAFT examples")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", help="output directory (defaults to --data-dir)")
     args = ap.parse_args()

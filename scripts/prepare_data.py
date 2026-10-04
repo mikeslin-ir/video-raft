@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -663,8 +664,42 @@ def retrieve(samples, pool, args):
 
 
 def sample_negatives(samples, pool, retrieved, args):
-    """§8: random / temporal / semantic / retriever-aware hard negatives."""
-    raise NotImplementedError
+    """Sample same-video random negatives for fixed-size RAFT training sets."""
+    if args.num_evidence <= 0:
+        raise ValueError(f"--num-evidence must be positive, got {args.num_evidence}")
+
+    negatives = {}
+    for sample in samples:
+        if sample["split"] != "train":
+            continue
+
+        gold_clip_ids = list(dict.fromkeys(map(str, sample["gold_clip_ids"])))
+        if len(gold_clip_ids) > args.num_evidence:
+            raise ValueError(
+                f"Question {sample['uid']!r} has {len(gold_clip_ids)} gold clips, "
+                f"which exceeds --num-evidence={args.num_evidence}"
+            )
+
+        gold_set = set(gold_clip_ids)
+        candidates = [
+            str(clip["clip_id"])
+            for clip in pool.get(sample["video_id"], [])
+            if str(clip["clip_id"]) not in gold_set
+        ]
+        count = args.num_evidence - len(gold_clip_ids)
+        if len(candidates) < count:
+            raise ValueError(
+                f"Question {sample['uid']!r} needs {count} random negatives to reach "
+                f"{args.num_evidence} evidence clips, but its video has only "
+                f"{len(candidates)} non-gold clips"
+            )
+
+        seed = hashlib.sha256(
+            f"{args.seed}:{sample['uid']}:random-negatives".encode()
+        ).digest()
+        rng = random.Random(int.from_bytes(seed[:8], "big"))
+        negatives[sample["uid"]] = rng.sample(candidates, count)
+    return negatives
 
 
 def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
@@ -695,11 +730,13 @@ def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
 
 
 def write_examples(samples, pool, retrieved, negatives, args):
-    """Write oracle-only or retrieved-evidence, answer-only SFT examples."""
-    if args.example_mode not in {"answer-only", "gold-only"}:
+    """Write answer-only SFT or random-negative RAFT examples."""
+    if args.example_mode not in {"answer-only", "random-negative"}:
         raise NotImplementedError(f"Unsupported example mode: {args.example_mode!r}")
-    if args.example_mode == "answer-only" and retrieved is None:
-        raise ValueError("answer-only examples require retrieved candidates")
+    if retrieved is None:
+        raise ValueError(f"{args.example_mode} examples require retrieved candidates")
+    if args.example_mode == "random-negative" and negatives is None:
+        raise ValueError("random-negative examples require sampled negatives")
 
     captions = _load_captions(args)
     clips_by_id = {
@@ -717,25 +754,46 @@ def write_examples(samples, pool, retrieved, negatives, args):
     for sample in samples:
         evidence = []
         evidence_blocks = []
-        if answer_only:
+        if answer_only or sample["split"] == "test":
             candidates = retrieved.get(sample["uid"])
             if candidates is None:
                 raise KeyError(f"No retrieved candidates for question {sample['uid']!r}")
+            if not answer_only and len(candidates) < args.num_evidence:
+                raise ValueError(
+                    f"Question {sample['uid']!r} has only {len(candidates)} retrieved "
+                    f"candidates; random-negative test examples require {args.num_evidence}"
+                )
+            if not answer_only:
+                candidates = candidates[:args.num_evidence]
             candidate_items = [
                 (str(candidate["clip_id"]), candidate) for candidate in candidates
             ]
         else:
+            negative_clip_ids = negatives.get(sample["uid"])
+            if negative_clip_ids is None:
+                raise KeyError(f"No random negatives for question {sample['uid']!r}")
             candidate_items = [
                 (clip_id, None) for clip_id in sample["gold_clip_ids"]
             ]
+            candidate_items = list(dict.fromkeys(candidate_items))
+            candidate_items += [(clip_id, None) for clip_id in negative_clip_ids]
+            if len(candidate_items) != args.num_evidence:
+                raise AssertionError(
+                    f"Question {sample['uid']!r} has {len(candidate_items)} evidence "
+                    f"items instead of {args.num_evidence}"
+                )
+        shuffle_seed = hashlib.sha256(
+            f"{args.seed}:{sample['uid']}:evidence-order".encode()
+        ).digest()
+        random.Random(int.from_bytes(shuffle_seed[:8], "big")).shuffle(candidate_items)
         gold_clip_ids = set(sample["gold_clip_ids"])
         for evidence_number, (clip_id, candidate) in enumerate(candidate_items, 1):
             clip = clips_by_id.get(clip_id)
             if clip is None:
-                raise KeyError(f"Gold clip {clip_id!r} is missing from the evidence pool")
+                raise KeyError(f"Evidence clip {clip_id!r} is missing from the evidence pool")
             caption = captions.get(clip_id)
             if not caption:
-                raise KeyError(f"Gold clip {clip_id!r} has no completed caption")
+                raise KeyError(f"Evidence clip {clip_id!r} has no completed caption")
             evidence_id = f"E{evidence_number}"
             timestamp = str(clip["timestamp"])
             evidence_record = {
@@ -768,7 +826,9 @@ def write_examples(samples, pool, retrieved, negatives, args):
         if answer_only:
             target = f"Answer: {sample['answer']}"
         else:
-            relevant_evidence = ", ".join(item["evidence_id"] for item in evidence)
+            relevant_evidence = ", ".join(
+                item["evidence_id"] for item in evidence if item["is_gold"]
+            )
             target = f"Relevant Evidence: {relevant_evidence}\nAnswer: {sample['answer']}"
         record = {
             "uid": sample["uid"],
@@ -839,12 +899,12 @@ def main() -> None:
     ap.add_argument("--embedding-batch-size", type=int, default=8)
     ap.add_argument("--embedding-max-length", type=int, default=8192)
     ap.add_argument("--retrieval-instruction", default=DEFAULT_RETRIEVAL_INSTRUCTION)
-    ap.add_argument("--negatives", default="temporal+retriever",
-                    help="random | temporal | semantic | retriever, or a '+' mixture")
-    ap.add_argument("--example-mode", default="retrieved",
-                    choices=["retrieved", "answer-only", "gold-only"],
-                    help="answer-only uses retrieved evidence and supervises only the answer")
-    ap.add_argument("--num-candidates", type=int, nargs="+", default=[4, 8, 16])
+    ap.add_argument("--example-mode", default="answer-only",
+                    choices=["answer-only", "random-negative"],
+                    help="answer-only supervises the answer over retrieved evidence; "
+                         "random-negative trains evidence selection using gold plus random evidence")
+    ap.add_argument("--num-evidence", type=int, default=8,
+                    help="fixed evidence count for random-negative RAFT examples")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", help="output directory (defaults to --data-dir)")
     args = ap.parse_args()
@@ -857,9 +917,6 @@ def main() -> None:
         return
     map_gold_evidence(samples, pool, args)
     if args.stop_after == "gold":
-        return
-    if args.example_mode == "gold-only":
-        write_examples(samples, pool, retrieved=None, negatives=None, args=args)
         return
     if args.retrieved:
         retrieved = _load_retrieved(Path(args.retrieved).expanduser().resolve())

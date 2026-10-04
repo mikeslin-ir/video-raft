@@ -487,6 +487,46 @@ def _load_embedding_cache(prefix: Path, fingerprint: str):
     return matrix
 
 
+def _load_clip_embeddings_for_semantic_negatives(args):
+    """Load cached normalized clip embeddings and return their row lookup."""
+    import numpy as np
+
+    if args.clip_embeddings:
+        prefix = Path(args.clip_embeddings).expanduser().resolve()
+        if prefix.suffix in {".npy", ".json"}:
+            prefix = prefix.with_suffix("")
+    elif args.retrieved:
+        prefix = (
+            Path(args.retrieved).expanduser().resolve().parent / "embeddings" / "clips"
+        )
+    else:
+        prefix = _output_dir(args) / "embeddings" / "clips"
+
+    matrix_path = prefix.with_suffix(".npy")
+    metadata_path = prefix.with_suffix(".json")
+    if not matrix_path.is_file() or not metadata_path.is_file():
+        raise FileNotFoundError(
+            "Semantic negatives require cached clip embeddings. Expected "
+            f"{matrix_path} and {metadata_path}; pass --clip-embeddings to select "
+            "a different cache."
+        )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        clip_ids = [str(clip_id) for clip_id in metadata["ids"]]
+        expected_count = int(metadata["count"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid clip-embedding metadata: {metadata_path}") from exc
+    matrix = np.load(matrix_path, mmap_mode="r")
+    if matrix.ndim != 2 or matrix.shape[0] != expected_count:
+        raise ValueError(
+            f"Clip embedding shape {matrix.shape} does not match count "
+            f"{expected_count} in {metadata_path}"
+        )
+    if len(clip_ids) != expected_count or len(set(clip_ids)) != len(clip_ids):
+        raise ValueError(f"Invalid or duplicate clip IDs in {metadata_path}")
+    return matrix, {clip_id: index for index, clip_id in enumerate(clip_ids)}
+
+
 def _save_embedding_cache(prefix: Path, matrix, ids: list[str], fingerprint: str, model_name: str) -> None:
     import numpy as np
     prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -668,10 +708,17 @@ def sample_negatives(samples, pool, retrieved, args):
     if args.num_evidence <= 0:
         raise ValueError(f"--num-evidence must be positive, got {args.num_evidence}")
     if args.example_mode not in {
-        "random-negative", "retriever-aware", "temporal-negative"
+        "random-negative", "retriever-aware", "temporal-negative",
+        "semantic-negative",
     }:
         raise ValueError(
             f"Negative sampling is unsupported for mode {args.example_mode!r}"
+        )
+
+    semantic_embeddings = semantic_rows = None
+    if args.example_mode == "semantic-negative":
+        semantic_embeddings, semantic_rows = (
+            _load_clip_embeddings_for_semantic_negatives(args)
         )
 
     negatives = {}
@@ -714,7 +761,7 @@ def sample_negatives(samples, pool, retrieved, args):
                 seen.add(clip_id)
                 candidates.append(candidate)
             selected = candidates[:count]
-        else:
+        elif args.example_mode == "temporal-negative":
             video_clips = pool.get(sample["video_id"], [])
             clips_by_id = {
                 str(clip["clip_id"]): clip for clip in video_clips
@@ -761,6 +808,57 @@ def sample_negatives(samples, pool, retrieved, args):
                 candidate["clip_id"],
             ))
             selected = candidates[:count]
+        else:
+            import numpy as np
+
+            assert semantic_embeddings is not None and semantic_rows is not None
+            video_clips = pool.get(sample["video_id"], [])
+            missing_gold = [
+                clip_id for clip_id in gold_clip_ids if clip_id not in semantic_rows
+            ]
+            if missing_gold:
+                raise KeyError(
+                    f"Gold clips for question {sample['uid']!r} are missing from the "
+                    f"embedding cache: {missing_gold}"
+                )
+            candidate_clips = [
+                clip for clip in video_clips
+                if str(clip["clip_id"]) not in gold_set
+            ]
+            missing_candidates = [
+                str(clip["clip_id"]) for clip in candidate_clips
+                if str(clip["clip_id"]) not in semantic_rows
+            ]
+            if missing_candidates:
+                raise KeyError(
+                    f"{len(missing_candidates)} candidate clips for question "
+                    f"{sample['uid']!r} are missing from the embedding cache"
+                )
+
+            gold_matrix = semantic_embeddings[
+                [semantic_rows[clip_id] for clip_id in gold_clip_ids]
+            ]
+            candidate_matrix = semantic_embeddings[
+                [semantic_rows[str(clip["clip_id"])] for clip in candidate_clips]
+            ]
+            similarities = candidate_matrix @ gold_matrix.T
+            matched_gold_indices = np.argmax(similarities, axis=1)
+            candidates = []
+            for clip, scores, matched_index in zip(
+                candidate_clips, similarities, matched_gold_indices
+            ):
+                candidates.append({
+                    "clip_id": str(clip["clip_id"]),
+                    "negative_type": "semantic",
+                    "semantic_similarity": float(scores[matched_index]),
+                    "matched_gold_clip_id": gold_clip_ids[int(matched_index)],
+                    "_clip_index": int(clip["clip_index"]),
+                })
+            candidates.sort(key=lambda candidate: (
+                -candidate["semantic_similarity"], candidate["_clip_index"],
+                candidate["clip_id"],
+            ))
+            selected = candidates[:count]
 
         if len(candidates) < count:
             raise ValueError(
@@ -803,7 +901,8 @@ def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
 def write_examples(samples, pool, retrieved, negatives, args):
     """Write answer-only SFT or negative-augmented RAFT examples."""
     if args.example_mode not in {
-        "answer-only", "random-negative", "retriever-aware", "temporal-negative"
+        "answer-only", "random-negative", "retriever-aware", "temporal-negative",
+        "semantic-negative",
     }:
         raise NotImplementedError(f"Unsupported example mode: {args.example_mode!r}")
     answer_only = args.example_mode == "answer-only"
@@ -895,6 +994,14 @@ def write_examples(samples, pool, retrieved, negatives, args):
                     evidence_record["matched_gold_clip_id"] = str(
                         candidate["matched_gold_clip_id"]
                     )
+                if "semantic_similarity" in candidate:
+                    evidence_record["negative_type"] = "semantic"
+                    evidence_record["semantic_similarity"] = float(
+                        candidate["semantic_similarity"]
+                    )
+                    evidence_record["matched_gold_clip_id"] = str(
+                        candidate["matched_gold_clip_id"]
+                    )
             evidence.append(evidence_record)
             evidence_blocks.append(f"[{evidence_id} | {timestamp}]\n{caption}")
         if not evidence:
@@ -977,6 +1084,9 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=8)
     ap.add_argument("--retrieved",
                     help="reuse an existing retrieved.jsonl instead of running retrieval")
+    ap.add_argument("--clip-embeddings",
+                    help="clip embedding cache prefix or .npy path for semantic negatives; "
+                         "defaults beside --retrieved")
     ap.add_argument("--captions", nargs="+",
                     help="caption JSONL file(s); defaults to shard files")
     ap.add_argument("--allow-missing-captions", action="store_true")
@@ -987,10 +1097,11 @@ def main() -> None:
     ap.add_argument("--retrieval-instruction", default=DEFAULT_RETRIEVAL_INSTRUCTION)
     ap.add_argument("--example-mode", default="answer-only",
                     choices=["answer-only", "random-negative", "retriever-aware",
-                             "temporal-negative"],
+                             "temporal-negative", "semantic-negative"],
                     help="answer-only supervises the answer over retrieved evidence; "
                          "RAFT modes train evidence selection using gold plus random, "
-                         "retriever-ranked, or temporally close negative evidence")
+                         "retriever-ranked, temporally close, or semantically similar "
+                         "negative evidence")
     ap.add_argument("--num-evidence", type=int, default=8,
                     help="fixed evidence count for negative-augmented RAFT examples")
     ap.add_argument("--seed", type=int, default=0)

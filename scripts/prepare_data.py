@@ -24,6 +24,11 @@ VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 # rounding as a new evidence clip.
 SEGMENT_BOUNDARY_TOLERANCE_SEC = 0.1
 OPTION_PATTERN = re.compile(r"\n\(([A-Z])\)\s*")
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+DEFAULT_RETRIEVAL_INSTRUCTION = (
+    "Given a multiple-choice question about a video, retrieve the video clip captions "
+    "that contain the evidence needed to answer it."
+)
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -434,9 +439,227 @@ def map_gold_evidence(samples, pool, args) -> None:
     _write_jsonl_atomic(samples, _output_dir(args) / "questions.gold.jsonl")
 
 
+def _caption_paths(args) -> list[Path]:
+    if args.captions:
+        return [Path(path).expanduser().resolve() for path in args.captions]
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    shards = sorted(data_dir.glob("clip_captions.shard_*-of-*.jsonl"))
+    return shards or [data_dir / "clip_captions.jsonl"]
+
+
+def _load_captions(args) -> dict[str, str]:
+    captions = {}
+    for path in _caption_paths(args):
+        if not path.is_file():
+            raise FileNotFoundError(f"Caption file not found: {path}")
+        with path.open(encoding="utf-8") as caption_file:
+            for line_number, line in enumerate(caption_file, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                    if record.get("status") == "complete" and record.get("caption"):
+                        captions[str(record["clip_id"])] = str(record["caption"]).strip()
+                except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                    raise ValueError(f"Invalid caption on line {line_number} of {path}") from exc
+    return captions
+
+
+def _embedding_fingerprint(ids: list[str], texts: list[str], model_name: str) -> str:
+    digest = hashlib.sha256(model_name.encode())
+    for item_id, text in zip(ids, texts):
+        digest.update(b"\0"); digest.update(item_id.encode()); digest.update(b"\0"); digest.update(text.encode())
+    return digest.hexdigest()
+
+
+def _load_embedding_cache(prefix: Path, fingerprint: str):
+    import numpy as np
+    matrix_path, metadata_path = prefix.with_suffix(".npy"), prefix.with_suffix(".json")
+    if not matrix_path.is_file() or not metadata_path.is_file():
+        return None
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if metadata.get("fingerprint") != fingerprint:
+        return None
+    matrix = np.load(matrix_path)
+    if matrix.shape[0] != metadata.get("count"):
+        return None
+    return matrix
+
+
+def _save_embedding_cache(prefix: Path, matrix, ids: list[str], fingerprint: str, model_name: str) -> None:
+    import numpy as np
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    temporary_matrix = prefix.with_suffix(".npy.tmp")
+    with temporary_matrix.open("wb") as output_file:
+        np.save(output_file, matrix)
+    temporary_matrix.replace(prefix.with_suffix(".npy"))
+    metadata = {"model": model_name, "count": len(ids), "ids": ids, "fingerprint": fingerprint}
+    temporary_metadata = prefix.with_suffix(".json.tmp")
+    temporary_metadata.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    temporary_metadata.replace(prefix.with_suffix(".json"))
+
+
+def _encode_texts(model, tokenizer, texts: list[str], args):
+    import numpy as np
+    import torch
+    vectors = []
+    for start in range(0, len(texts), args.embedding_batch_size):
+        batch = tokenizer(
+            texts[start:start + args.embedding_batch_size], padding=True, truncation=True,
+            max_length=args.embedding_max_length, return_tensors="pt",
+        ).to(args.embedding_device)
+        with torch.inference_mode():
+            hidden = model(**batch).last_hidden_state
+            if tokenizer.padding_side == "left":
+                pooled = hidden[:, -1]
+            else:
+                sequence_lengths = batch["attention_mask"].sum(dim=1) - 1
+                pooled = hidden[
+                    torch.arange(hidden.shape[0], device=hidden.device), sequence_lengths
+                ]
+            pooled = torch.nn.functional.normalize(pooled, p=2, dim=1)
+        vectors.append(pooled.float().cpu().numpy())
+    return np.concatenate(vectors, axis=0)
+
+
+def _rank_with_cosine(clip_embeddings, question_embedding, indices, top_k: int):
+    """Return (global clip index, cosine score) pairs using exact NumPy search."""
+    scores = clip_embeddings[indices] @ question_embedding
+    ranked_local = scores.argsort()[::-1][:top_k]
+    return [(indices[local], float(scores[local])) for local in ranked_local]
+
+
+def _build_faiss_indices(clip_embeddings, indices_by_video, args):
+    """Build one cosine-compatible FAISS index for each video's evidence pool."""
+    try:
+        import faiss
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            "FAISS retrieval requires faiss-cpu or faiss-gpu; install one of them "
+            "or use --retrieval-backend cosine"
+        ) from exc
+
+    dimension = clip_embeddings.shape[1]
+    indices = {}
+    for video_id, global_indices in indices_by_video.items():
+        if args.faiss_index == "flat":
+            index = faiss.IndexFlatIP(dimension)
+        else:
+            index = faiss.IndexHNSWFlat(
+                dimension, args.faiss_hnsw_m, faiss.METRIC_INNER_PRODUCT
+            )
+            index.hnsw.efConstruction = args.faiss_ef_construction
+            index.hnsw.efSearch = args.faiss_ef_search
+        vectors = np.ascontiguousarray(
+            clip_embeddings[global_indices], dtype=np.float32
+        )
+        index.add(vectors)
+        indices[video_id] = (index, global_indices)
+    return indices
+
+
+def _rank_with_faiss(faiss_indices, video_id, question_embedding, top_k: int):
+    """Return (global clip index, cosine score) pairs from a video's FAISS index."""
+    import numpy as np
+
+    index, global_indices = faiss_indices[video_id]
+    query = np.ascontiguousarray(question_embedding[None, :], dtype=np.float32)
+    scores, local_indices = index.search(query, min(top_k, index.ntotal))
+    return [
+        (global_indices[local_index], float(score))
+        for local_index, score in zip(local_indices[0], scores[0])
+        if local_index >= 0
+    ]
+
+
 def retrieve(samples, pool, args):
-    """§6: Top-K candidates per question (simple embedding retriever or MERIT)."""
-    raise NotImplementedError
+    """Embed questions and caption prompts with Qwen3-Embedding-4B and retrieve per video."""
+    if args.retriever != "embedding":
+        raise NotImplementedError("MERIT retrieval is not implemented yet")
+    captions = _load_captions(args)
+    clips = [clip for video_clips in pool.values() for clip in video_clips]
+    missing = [clip["clip_id"] for clip in clips if clip["clip_id"] not in captions]
+    if missing and not args.allow_missing_captions:
+        raise RuntimeError(
+            f"Missing captions for {len(missing)} of {len(clips)} clips; finish captioning "
+            "or pass --allow-missing-captions for a partial development run"
+        )
+    clip_ids = [clip["clip_id"] for clip in clips]
+    clip_texts = [
+        f"Video clip evidence.\nTimestamp: {clip['timestamp']}\nVisual caption: "
+        f"{captions.get(clip['clip_id'], 'Caption unavailable.')}"
+        for clip in clips
+    ]
+    question_ids = [sample["uid"] for sample in samples]
+    question_texts = [
+        f"Instruct: {args.retrieval_instruction}\nQuery: {sample['retrieval_query']}"
+        for sample in samples
+    ]
+    _write_jsonl_atomic(
+        [
+            {"clip_id": clip["clip_id"], "video_id": clip["video_id"], "text": text}
+            for clip, text in zip(clips, clip_texts)
+        ],
+        _output_dir(args) / "clip_embedding_inputs.jsonl",
+    )
+    _write_jsonl_atomic(
+        [
+            {"uid": sample["uid"], "video_id": sample["video_id"], "text": text}
+            for sample, text in zip(samples, question_texts)
+        ],
+        _output_dir(args) / "question_embedding_inputs.jsonl",
+    )
+    cache_dir = _output_dir(args) / "embeddings"
+    clip_fp = _embedding_fingerprint(clip_ids, clip_texts, args.embedding_model)
+    question_fp = _embedding_fingerprint(question_ids, question_texts, args.embedding_model)
+    clip_embeddings = _load_embedding_cache(cache_dir / "clips", clip_fp)
+    question_embeddings = _load_embedding_cache(cache_dir / "questions", question_fp)
+    if clip_embeddings is None or question_embeddings is None:
+        try:
+            from transformers import AutoModel, AutoTokenizer
+        except ImportError as exc:
+            raise RuntimeError("Transformers is required for Qwen3-Embedding retrieval") from exc
+        tokenizer = AutoTokenizer.from_pretrained(args.embedding_model, padding_side="left")
+        model = AutoModel.from_pretrained(
+            args.embedding_model, dtype="auto", attn_implementation="sdpa"
+        ).to(args.embedding_device).eval()
+        if clip_embeddings is None:
+            clip_embeddings = _encode_texts(model, tokenizer, clip_texts, args)
+            _save_embedding_cache(cache_dir / "clips", clip_embeddings, clip_ids, clip_fp, args.embedding_model)
+        if question_embeddings is None:
+            question_embeddings = _encode_texts(model, tokenizer, question_texts, args)
+            _save_embedding_cache(
+                cache_dir / "questions", question_embeddings, question_ids,
+                question_fp, args.embedding_model,
+            )
+    indices_by_video: dict[str, list[int]] = {}
+    for index, clip in enumerate(clips):
+        indices_by_video.setdefault(clip["video_id"], []).append(index)
+    faiss_indices = None
+    if args.retrieval_backend == "faiss":
+        faiss_indices = _build_faiss_indices(clip_embeddings, indices_by_video, args)
+    retrieved = {}
+    output_records = []
+    for sample_index, sample in enumerate(samples):
+        indices = indices_by_video[sample["video_id"]]
+        if faiss_indices is None:
+            ranked = _rank_with_cosine(
+                clip_embeddings, question_embeddings[sample_index], indices, args.top_k
+            )
+        else:
+            ranked = _rank_with_faiss(
+                faiss_indices, sample["video_id"],
+                question_embeddings[sample_index], args.top_k,
+            )
+        candidates = [
+            {"rank": rank, "clip_id": clips[clip_index]["clip_id"], "score": score}
+            for rank, (clip_index, score) in enumerate(ranked, 1)
+        ]
+        retrieved[sample["uid"]] = candidates
+        output_records.append({"uid": sample["uid"], "video_id": sample["video_id"], "candidates": candidates})
+    _write_jsonl_atomic(output_records, _output_dir(args) / "retrieved.jsonl")
+    return retrieved
 
 
 def sample_negatives(samples, pool, retrieved, args):
@@ -444,9 +667,136 @@ def sample_negatives(samples, pool, retrieved, args):
     raise NotImplementedError
 
 
+def _load_retrieved(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """Load and validate a previously generated retrieved.jsonl."""
+    retrieved = {}
+    with path.open(encoding="utf-8") as retrieval_file:
+        for line_number, line in enumerate(retrieval_file, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                uid = str(record["uid"])
+                candidates = record["candidates"]
+                if not isinstance(candidates, list):
+                    raise TypeError("candidates must be a list")
+                for candidate in candidates:
+                    str(candidate["clip_id"])
+                    int(candidate["rank"])
+                    float(candidate["score"])
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid retrieval record on line {line_number} of {path}"
+                ) from exc
+            if uid in retrieved:
+                raise ValueError(f"Duplicate retrieval uid {uid!r} in {path}")
+            retrieved[uid] = candidates
+    return retrieved
+
+
 def write_examples(samples, pool, retrieved, negatives, args):
-    """§9: train = gold + negatives (shuffled); test = retriever Top-K (same for all models)."""
-    raise NotImplementedError
+    """Write oracle-only or retrieved-evidence, answer-only SFT examples."""
+    if args.example_mode not in {"answer-only", "gold-only"}:
+        raise NotImplementedError(f"Unsupported example mode: {args.example_mode!r}")
+    if args.example_mode == "answer-only" and retrieved is None:
+        raise ValueError("answer-only examples require retrieved candidates")
+
+    captions = _load_captions(args)
+    clips_by_id = {
+        str(clip["clip_id"]): clip
+        for video_clips in pool.values()
+        for clip in video_clips
+    }
+    answer_only = args.example_mode == "answer-only"
+    system_prompt = (
+        "Answer the multiple-choice video question using the candidate evidence. "
+        + ("Output only `Answer: <option>`." if answer_only else
+           "Identify the relevant evidence and output the answer option.")
+    )
+    outputs = {"all": [], "train": [], "test": []}
+    for sample in samples:
+        evidence = []
+        evidence_blocks = []
+        if answer_only:
+            candidates = retrieved.get(sample["uid"])
+            if candidates is None:
+                raise KeyError(f"No retrieved candidates for question {sample['uid']!r}")
+            candidate_items = [
+                (str(candidate["clip_id"]), candidate) for candidate in candidates
+            ]
+        else:
+            candidate_items = [
+                (clip_id, None) for clip_id in sample["gold_clip_ids"]
+            ]
+        gold_clip_ids = set(sample["gold_clip_ids"])
+        for evidence_number, (clip_id, candidate) in enumerate(candidate_items, 1):
+            clip = clips_by_id.get(clip_id)
+            if clip is None:
+                raise KeyError(f"Gold clip {clip_id!r} is missing from the evidence pool")
+            caption = captions.get(clip_id)
+            if not caption:
+                raise KeyError(f"Gold clip {clip_id!r} has no completed caption")
+            evidence_id = f"E{evidence_number}"
+            timestamp = str(clip["timestamp"])
+            evidence_record = {
+                "evidence_id": evidence_id,
+                "clip_id": clip_id,
+                "video_id": clip["video_id"],
+                "start_time": clip["start_time"],
+                "end_time": clip["end_time"],
+                "timestamp": timestamp,
+                "caption": caption,
+                "is_gold": clip_id in gold_clip_ids,
+            }
+            if candidate is not None:
+                evidence_record["retrieval_rank"] = int(candidate["rank"])
+                evidence_record["retrieval_score"] = float(candidate["score"])
+            evidence.append(evidence_record)
+            evidence_blocks.append(f"[{evidence_id} | {timestamp}]\n{caption}")
+        if not evidence:
+            raise ValueError(f"Question {sample['uid']!r} has no candidate evidence")
+
+        options_text = "\n".join(
+            f"{label}. {text}" for label, text in sample["options"].items()
+        )
+        prompt = (
+            f"Question:\n{sample['question']}\n\n"
+            "Candidate Evidence:\n\n"
+            + "\n\n".join(evidence_blocks)
+            + f"\n\nOptions:\n{options_text}"
+        )
+        if answer_only:
+            target = f"Answer: {sample['answer']}"
+        else:
+            relevant_evidence = ", ".join(item["evidence_id"] for item in evidence)
+            target = f"Relevant Evidence: {relevant_evidence}\nAnswer: {sample['answer']}"
+        record = {
+            "uid": sample["uid"],
+            "video_id": sample["video_id"],
+            "split": sample["split"],
+            "question": sample["question"],
+            "options": sample["options"],
+            "answer": sample["answer"],
+            "gold_clip_ids": list(sample["gold_clip_ids"]),
+            "evidence": evidence,
+            "prompt": prompt,
+            "target": target,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": target},
+            ],
+        }
+        split = sample["split"]
+        if split not in {"train", "test"}:
+            raise ValueError(f"Unsupported split {split!r} for question {sample['uid']!r}")
+        outputs["all"].append(record)
+        outputs[split].append(record)
+
+    output_dir = _output_dir(args)
+    for split, records in outputs.items():
+        _write_jsonl_atomic(records, output_dir / f"{split}.jsonl")
+    return outputs
 
 
 def main() -> None:
@@ -464,14 +814,36 @@ def main() -> None:
     ap.add_argument("--evidence-pool",
                     help="existing evidence manifest (defaults to DATA_DIR/evidence_pool.jsonl)")
     ap.add_argument("--stop-after",
-                    choices=["evidence-pool", "questions", "gold", "all"], default="all")
+                    choices=["evidence-pool", "questions", "gold", "retrieval", "all"],
+                    default="all")
     ap.add_argument("--test-ratio", type=float, default=0.2)
     ap.add_argument("--gold-iou-threshold", type=float, default=0.3,
                     help="minimum temporal IoU for gold clips; falls back to the best clip")
     ap.add_argument("--retriever", default="embedding", choices=["embedding", "merit"])
+    ap.add_argument("--retrieval-backend", default="cosine", choices=["cosine", "faiss"],
+                    help="vector-search backend; cosine is exact NumPy search")
+    ap.add_argument("--faiss-index", default="flat", choices=["flat", "hnsw"],
+                    help="FAISS flat is exact; HNSW is approximate nearest-neighbor search")
+    ap.add_argument("--faiss-hnsw-m", type=int, default=32,
+                    help="number of HNSW graph neighbors per node")
+    ap.add_argument("--faiss-ef-construction", type=int, default=200)
+    ap.add_argument("--faiss-ef-search", type=int, default=64)
     ap.add_argument("--top-k", type=int, default=8)
+    ap.add_argument("--retrieved",
+                    help="reuse an existing retrieved.jsonl instead of running retrieval")
+    ap.add_argument("--captions", nargs="+",
+                    help="caption JSONL file(s); defaults to shard files")
+    ap.add_argument("--allow-missing-captions", action="store_true")
+    ap.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL)
+    ap.add_argument("--embedding-device", default="cuda:0")
+    ap.add_argument("--embedding-batch-size", type=int, default=8)
+    ap.add_argument("--embedding-max-length", type=int, default=8192)
+    ap.add_argument("--retrieval-instruction", default=DEFAULT_RETRIEVAL_INSTRUCTION)
     ap.add_argument("--negatives", default="temporal+retriever",
                     help="random | temporal | semantic | retriever, or a '+' mixture")
+    ap.add_argument("--example-mode", default="retrieved",
+                    choices=["retrieved", "answer-only", "gold-only"],
+                    help="answer-only uses retrieved evidence and supervises only the answer")
     ap.add_argument("--num-candidates", type=int, nargs="+", default=[4, 8, 16])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", help="output directory (defaults to --data-dir)")
@@ -486,7 +858,18 @@ def main() -> None:
     map_gold_evidence(samples, pool, args)
     if args.stop_after == "gold":
         return
-    retrieved = retrieve(samples, pool, args)
+    if args.example_mode == "gold-only":
+        write_examples(samples, pool, retrieved=None, negatives=None, args=args)
+        return
+    if args.retrieved:
+        retrieved = _load_retrieved(Path(args.retrieved).expanduser().resolve())
+    else:
+        retrieved = retrieve(samples, pool, args)
+    if args.stop_after == "retrieval":
+        return
+    if args.example_mode == "answer-only":
+        write_examples(samples, pool, retrieved, negatives=None, args=args)
+        return
     negatives = sample_negatives(samples, pool, retrieved, args)
     write_examples(samples, pool, retrieved, negatives, args)
 

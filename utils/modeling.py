@@ -60,5 +60,10 @@ class AnswerCollator:
     def __call__(self, features):
         import torch
         width = max(len(f['input_ids']) for f in features)
-        return {key: torch.tensor([f[key] + [padding] * (width - len(f[key])) for f in features])
+        batch = {key: torch.tensor([f[key] + [padding] * (width - len(f[key])) for f in features])
                 for key, padding in [('input_ids', self.pad_token_id), ('attention_mask', 0), ('labels', -100)]}
+
+        if 'evidence_labels' in features[0]:
+            from .evidence_training import collate_evidence
+            batch.update(collate_evidence(features))
+        return batch

@@ -60,12 +60,18 @@ def load_examples(path, expected_evidence=None, split=None):
             for item in evidence:
                 if not isinstance(item, dict):
                     raise ValueError('evidence items must be objects')
-                for key in ('clip_id', 'timestamp', 'text'):
+                if 'text' in item:
+                    raise ValueError('evidence.text is not supported; use evidence.caption')
+                for key in ('clip_id', 'timestamp', 'caption'):
                     if not isinstance(item.get(key), str) or not item[key].strip():
                         raise ValueError(f'evidence.{key} must be a nonempty string')
                 if item['clip_id'] in clip_ids:
                     raise ValueError('duplicate clip_id within question')
                 clip_ids.add(item['clip_id'])
+            if 'gold_clip_ids' in row:
+                if 'gold_evidence_ids' in row and row['gold_evidence_ids'] != row['gold_clip_ids']:
+                    raise ValueError('gold_clip_ids conflicts with gold_evidence_ids')
+                row['gold_evidence_ids'] = row['gold_clip_ids']
             if 'gold_evidence_ids' in row:
                 gold = row['gold_evidence_ids']
                 if not isinstance(gold, list) or any(not isinstance(x, str) or not x.strip() for x in gold):

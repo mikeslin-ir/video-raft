@@ -12,6 +12,7 @@ venv/
 
 # data, artifacts, checkpoints
 /data/
+/cache/
 /outputs/
 /checkpoints/
 /runs/

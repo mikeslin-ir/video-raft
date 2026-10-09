@@ -4,8 +4,16 @@ import re
 
 def parse_answer(text, options):
     match = re.fullmatch(r'\s*(?:Answer\s*:\s*)?\(?([A-Z])\)?[.]?\s*', text, re.I)
-    answer = match.group(1).upper() if match else None
-    return answer if answer in options else None
+    if match:
+        answer = match.group(1).upper()
+        return answer if answer in options else None
+    # Accept copied option text only when it agrees with the selected label.
+    match = re.fullmatch(r'\s*Answer\s*:\s*([A-Z])\.\s+(.+?)\s*', text, re.I)
+    if match:
+        answer, option_text = match.group(1).upper(), match.group(2)
+        if answer in options and ' '.join(option_text.split()) == ' '.join(options[answer].split()):
+            return answer
+    return None
 
 
 def score(rows):
@@ -14,10 +22,14 @@ def score(rows):
         return sum(r['prediction'] == r['gold_answer'] for r in items) / len(items) if items else None
     categories = sorted({c for r in labeled for c in r.get('question_type', [])})
     invalid = sum(r['prediction'] is None for r in rows)
+    format_rows = [r for r in rows if r.get('answer_format_valid') is not None]
     return {
         **evidence_metrics(rows),
         'num_examples': len(rows), 'num_labeled': len(labeled),
         'accuracy': accuracy(labeled), 'num_invalid': invalid,
+        'num_format_scored': len(format_rows),
+        'format_compliance_rate': (sum(r['answer_format_valid'] for r in format_rows) / len(format_rows)
+                                   if format_rows else None),
         'invalid_answer_rate': invalid / len(rows) if rows else None,
         'category_accuracy': {c: accuracy([r for r in labeled if c in r.get('question_type', [])]) for c in categories},
         'input_tokens': sum(r.get('input_tokens', 0) for r in rows),
@@ -28,7 +40,9 @@ def score(rows):
 
 def parse_output(text, options, evidence_order, mode):
     if mode == 'answer-only':
-        return {'prediction': parse_answer(text, options)}
+        prediction = parse_answer(text, options)
+        return {'prediction': prediction,
+                'answer_format_valid': prediction is not None and text.strip() == f'Answer: {prediction}'}
     answer_lines = re.findall(r'^Answer:\s*([^\n]+)$', text.strip(), re.M)
     prediction = parse_answer(answer_lines[0], options) if len(answer_lines) == 1 else None
     match = re.fullmatch(r'Relevant Evidence:\s*([^\n]+)\nAnswer:\s*[^\n]+', text.strip())

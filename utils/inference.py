@@ -32,6 +32,9 @@ def generate(examples, args):
     )
     if args.adapter:
         from peft import PeftModel
+        if 'evidence_head' in (adapter_config.modules_to_save or []):
+            from .evidence_training import attach_evidence_head
+            attach_evidence_head(model)
         model = PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
     model.eval()
     args.runtime = {'torch': torch.__version__, 'transformers': transformers.__version__,
@@ -51,12 +54,20 @@ def generate(examples, args):
         def synchronize():
             for device in range(torch.cuda.device_count()):
                 torch.cuda.synchronize(device)
+        constraints = {}
+        if getattr(args, 'constrained_decoding', False):
+            from .constrained_decoding import generation_constraints
+            constraints = generation_constraints(
+                tokenizer, [row['options'] for row in batch],
+                [len(order) for _, order in prepared], args.mode,
+                encoded['input_ids'].shape[1], args.max_new_tokens)
         synchronize()
         began = time.perf_counter()
         with torch.inference_mode():
             output = model.generate(**encoded, do_sample=False, num_beams=1,
+                                    temperature=None, top_p=None, top_k=None,
                                     max_new_tokens=args.max_new_tokens,
-                                    pad_token_id=tokenizer.pad_token_id)
+                                    pad_token_id=tokenizer.pad_token_id, **constraints)
         synchronize()
         elapsed = time.perf_counter() - began
         tokens = output[:, encoded['input_ids'].shape[1]:]

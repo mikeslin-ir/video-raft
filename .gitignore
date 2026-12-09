@@ -110,6 +110,7 @@ venv/
 /data_script/run_vts_filter_diagnosis.sh
 /data_script/watch_vts_filter.py
 /examples/lvbench_oracle_annotation_overrides.json
+/examples/*.notes.md
 /launcher/construct_cgbench_evidence.sh
 /launcher/construct_lvbench_evidence.sh
 /launcher/create_dataset_v2.sh

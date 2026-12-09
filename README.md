@@ -197,7 +197,8 @@ The builders below read **fixed archived inputs**. Pointing the retrieval above 
 ```bash
 # Archived CG split: embeddings, then frozen top-32 pools (the controller requires an empty CUDA_VISIBLE_DEVICES)
 CG=outputs/baseline_newsplit_20261126
-# Plan mode reads $CG/budget.json and $CG/inventory.json.
+# Plan mode reads $CG/budget.json and $CG/inventory.json; importing study.py also needs the lab-only
+# outputs/solver_retrain_20261122/checkpoints/B1/training_config.json (not in Git).
 CUDA_VISIBLE_DEVICES='' python -B "$CG/launch.py" --stage embed            # plan only: GPU estimate
 CUDA_VISIBLE_DEVICES='' python -B "$CG/launch.py" --stage embed --launch   # fills missing vectors
 CUDA_VISIBLE_DEVICES='' python -B "$CG/launch.py" --stage inputs --launch

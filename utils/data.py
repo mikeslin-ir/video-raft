@@ -26,7 +26,7 @@ def question_options(row):
     return (embedded if embedded else explicit), bool(embedded)
 
 
-def load_examples(path, expected_evidence=None, split=None):
+def load_examples(path, expected_evidence=None, split=None, *, allow_empty_evidence=False):
     examples, seen, video_splits = [], set(), {}
     for line_number, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip():
@@ -52,7 +52,7 @@ def load_examples(path, expected_evidence=None, split=None):
             if row.get('answer') is not None and row['answer'] not in options:
                 raise ValueError('answer must be a valid option label')
             evidence = row.get('evidence')
-            if not isinstance(evidence, list) or not evidence:
+            if not isinstance(evidence, list) or (not evidence and not allow_empty_evidence):
                 raise ValueError('evidence must be a nonempty list')
             if expected_evidence is not None and len(evidence) != expected_evidence:
                 raise ValueError(f'expected {expected_evidence} evidence items')

@@ -25,6 +25,120 @@ venv/
 # Local software checks
 /tests/
 
-# Local documentation
-/README.md
-/requirements.txt
+
+# Local one-off processing scripts
+/tmp/
+
+# Local VTS-protocol experiments and artifacts
+/VTS/
+
+
+# Experiment logs, notes, proposals and decks (kept local)
+/weekly_log/
+/schedule.md
+/summary.md
+/*proposal*.md
+/PROPOSAL*.md
+/GRPO*.md
+/future_survey.md
+/slides/
+/prompts/
+*.log
+*.pid
+*.out
+
+# Third-party papers (not ours to redistribute)
+*.pdf
+/Qin_*.txt
+
+# Analysis code (method code only on this branch)
+/assemble.py
+/test_assemble.py
+
+# Non-method requirement sets
+/requirements-keys.txt
+/requirements-molmo2.txt
+/requirements-qwen35-wemm.txt
+
+# Data, notes and binaries anywhere
+/logs/
+/notes/
+/datasets/
+*.csv
+*.parquet
+*.tsv
+*.jsonl
+*.sqlite
+*.so
+*.jpg
+*.png
+*.mp4
+
+# Method source inside outputs/ and VTS/ is force-added (git add -f);
+# everything else there stays ignored.
+
+# Local, non-method code and notes in package folders
+/scripts/tests/
+/data_script/BENCHMARK_VTS_FILTER.md
+/data_script/FILTER_CGBENCH_TEXT_SHORTCUTS.md
+/data_script/FILTER_CGBENCH_VTS.md
+/data_script/RETRIEVE_CGBENCH_MDF.md
+/data_script/analyze_cgbench_base.py
+/data_script/analyze_cgbench_caption_sampling_ablation.py
+/data_script/analyze_qwen_caption_mdf_ablation.py
+/data_script/analyze_qwen_frame_budget_ablation.py
+/data_script/analyze_vts_filter_revision.py
+/data_script/audit_cgbench_retrieval.py
+/data_script/benchmark_captioning.py
+/data_script/benchmark_qwen_mdf.py
+/data_script/benchmark_vts_filter.py
+/data_script/benchmark_wemm.py
+/data_script/create_dataset_v2.sh
+/data_script/diagnose_vts_supporting.py
+/data_script/evaluate_cgbench_molmo_base.sh
+/data_script/evaluate_cgbench_text_filtered_sampling.sh
+/data_script/filter_cgbench_text_shortcuts.py
+/data_script/filter_cgbench_text_shortcuts.sh
+/data_script/filter_cgbench_vts_vllm.sh
+/data_script/merge_vts_filter.py
+/data_script/prepare_cgbench_caption_sampling_ablation.py
+/data_script/prepare_qwen_caption_mdf_ablation.py
+/data_script/requirements-molmo2.txt
+/data_script/requirements-qwen35-wemm.txt
+/data_script/retrieve_cgbench_filtered_mdf.sh
+/data_script/run_vts_filter_corrected.sh
+/data_script/run_vts_filter_diagnosis.sh
+/data_script/watch_vts_filter.py
+/examples/lvbench_oracle_annotation_overrides.json
+/launcher/construct_cgbench_evidence.sh
+/launcher/construct_lvbench_evidence.sh
+/launcher/create_dataset_v2.sh
+/launcher/evaluate_two_stage.sh
+/launcher/prepare_two_stage_qa.sh
+/launcher/repair_molmo_captions.sh
+/launcher/train_cgbench_simple_sft.sh
+/launcher/train_qa.sh
+/launcher/train_selector.sh
+/launcher/two_stage_train.bash
+/scripts/CONSTRUCT_EVIDENCE.md
+/scripts/OUTPUTS.md
+/scripts/PREPARE_DATA.md
+/scripts/QA_GRPO.md
+/scripts/TWO_STAGE.md
+/scripts/diagnose_top4.py
+/scripts/evaluate_two_stage.py
+/scripts/qa_grpo.py
+/scripts/train_qa.py
+/scripts/train_selector.py
+/utils/answer_training.py
+/utils/frame_training.py
+/utils/grpo_clip_rewards.py
+/utils/grpo_inclusion.py
+/utils/grpo_replicas.py
+/utils/grpo_selector.py
+/utils/grpo_text_features.py
+/utils/grpo_threshold.py
+/utils/selector_model.py
+/utils/selector_training.py
+/utils/two_stage.py
+/utils/two_stage_inference.py

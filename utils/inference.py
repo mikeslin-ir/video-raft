@@ -3,16 +3,14 @@ import time
 from .prompting import build_prompt
 from .metrics import parse_output
 from .modeling import load_tokenizer, load_text_model
+from .devices import validate_cuda
 
 
 def generate(examples, args):
     import torch
     import transformers
 
-    if args.gpus is not None:
-        requested = len(args.gpus.split(','))
-        if not torch.cuda.is_available() or torch.cuda.device_count() != requested:
-            raise ValueError('requested GPUs are not all visible; check --gpus and CUDA availability')
+    validate_cuda(torch)
     torch.manual_seed(args.seed)
     if args.adapter:
         from peft import PeftConfig
@@ -32,9 +30,6 @@ def generate(examples, args):
     )
     if args.adapter:
         from peft import PeftModel
-        if 'evidence_head' in (adapter_config.modules_to_save or []):
-            from .evidence_training import attach_evidence_head
-            attach_evidence_head(model)
         model = PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
     model.eval()
     args.runtime = {'torch': torch.__version__, 'transformers': transformers.__version__,

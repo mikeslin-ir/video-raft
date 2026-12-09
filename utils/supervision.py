@@ -14,6 +14,8 @@ def supervision_fields(row, mode, order):
         raise ValueError(f"{row['uid']}: raft requires gold_evidence_ids (or gold_clip_ids)")
     gold = set(row['gold_evidence_ids'])
     labels = [int(clip_id in gold) for clip_id in order]
+    if row.get('gold_absent') and any(labels):
+        raise ValueError(f"{row['uid']}: gold-absent row contains displayed gold evidence")
     selected = ', '.join(f'E{i}' for i, label in enumerate(labels, 1) if label) or 'NONE'
     return {'target': f'Relevant Evidence: {selected}\n{answer}', 'evidence_labels': labels}
 

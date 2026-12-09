@@ -52,4 +52,4 @@ def generation_constraints(tokenizer, options, evidence_counts, mode, prompt_wid
 
     return dict(prefix_allowed_tokens_fn=allowed, eos_token_id=eos,
                 forced_eos_token_id=None, forced_bos_token_id=None,
-                min_length=0, min_new_tokens=0)
+                min_new_tokens=0)

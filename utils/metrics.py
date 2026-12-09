@@ -60,7 +60,7 @@ def parse_output(text, options, evidence_order, mode):
 
 
 def evidence_metrics(rows):
-    raft = [r for r in rows if r.get('mode') == 'raft']
+    raft = [r for r in rows if r.get('mode') in ('raft', 'two-stage')]
     labeled = [r for r in raft if r.get('gold_evidence_ids') is not None]
     values = []
     for row in labeled:
@@ -77,7 +77,7 @@ def evidence_metrics(rows):
         values.append((precision, recall, f1))
     return {
         'num_evidence_labeled': len(labeled),
-        'invalid_evidence_rate': sum(not r.get('evidence_output_valid', False) for r in raft) / len(raft) if raft else None,
+        'invalid_evidence_rate': sum(not r.get('evidence_output_valid', r.get('mode') == 'two-stage') for r in raft) / len(raft) if raft else None,
         **{f'evidence_{name}_macro': sum(v[i] for v in values) / len(values) if values else None
            for i, name in enumerate(('precision', 'recall', 'f1'))},
     }

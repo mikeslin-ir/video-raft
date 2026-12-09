@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from .devices import visible_devices
 
 
 def merge_predictions(examples, shard_paths):
@@ -23,7 +24,7 @@ def merge_predictions(examples, shard_paths):
 
 
 def generate_parallel(examples, args):
-    devices = args.gpus.split(',')[:len(examples)]
+    devices = visible_devices()[:len(examples)]
     workers = []
     logs = []
     began = time.perf_counter()
@@ -33,7 +34,7 @@ def generate_parallel(examples, args):
             out.parent.mkdir(parents=True, exist_ok=True)
             log = (out.parent / f'gpu_{gpu}.log').open('w')
             logs.append(log)
-            settings = {**vars(args), 'gpus': gpu, 'out': str(out),
+            settings = {**vars(args), 'out': str(out),
                         'parallelism': 'model', 'num_shards': len(devices), 'shard_index': rank}
             command = [sys.executable, '-u', str(Path(__file__).resolve().parents[1] / 'scripts/evaluate.py')]
             for key, value in settings.items():

@@ -1,0 +1,103 @@
+{
+  "order": [
+    "open",
+    "held",
+    "test",
+    "lvbench"
+  ],
+  "questions": {
+    "open": 231,
+    "held": 289,
+    "test": 922,
+    "lvbench": 1549
+  },
+  "open_min_correct": 114,
+  "open_controls": [
+    "C1",
+    "C2",
+    "C3"
+  ],
+  "open_requires_strict_win": true,
+  "min_net_vs_R8": {
+    "held": 6,
+    "test": 19,
+    "lvbench": 31
+  },
+  "bootstrap": {
+    "baseline": "R8",
+    "unit": "video",
+    "weight": "question",
+    "draws": 5000,
+    "seed": 42,
+    "lower_percentile": 2.5,
+    "upper_percentile": 97.5,
+    "lower_exclusive": 0
+  },
+  "z3_control": "highest open correct among C1,C2,C3; ties in listed order",
+  "ridge_C": [
+    0.01,
+    0.1,
+    1,
+    10,
+    100
+  ],
+  "fit_arms": [
+    "R8",
+    "zoom",
+    "R2"
+  ],
+  "ridge_cv": "five fixed folds by video; pooled out-of-fold binary log loss; lowest C on ties; unpenalized intercept; strict probability > 0.5",
+  "C1": "all-option convex log-probability fusion; R2 weight 0..1 in steps of 0.05; minimum pooled five-fold validation multiclass log loss on fit; tie nearest 0.5 then smaller",
+  "C2": "fixed argmax of its own read: first eight clips, at most twelve endpoint-inclusive frames each, 131072 px cap",
+  "C3": "fixed argmax of summed R8 and extra log-probabilities, each averaged over its aligned cyclic shifts; extra reverses the options",
+  "M2": "midpoint thumbnails then two dense segments, one caption per unique clip; floor midpoint; up to twelve frames per segment without spill; spend residual R8 budget using mixed grid allocator",
+  "exploratory_only": [
+    "M2-G2",
+    "M2-S1",
+    "M2T-R8",
+    "M2T-G2",
+    "M2T-Z-fuse",
+    "zoom_any"
+  ],
+  "version": "A1",
+  "A1": {
+    "version": "A1",
+    "previous_rule_sha256": "7e7fc063406123b111dd95481f4dd6d8a685481ef8e579d4e0766efbf4f4c950",
+    "registered_before": "This study has read no open, held, CG test or LVBench outcome of this study, and has not seen v5 validation-2 or test results. No zoom or M2 GPU stage has run.",
+    "arms": [
+      "zoom",
+      "M2T-S1",
+      "M2T-Z"
+    ],
+    "exploratory_only": [
+      "M2-G2",
+      "M2-S1",
+      "M2T-R8",
+      "M2T-G2",
+      "M2T-Z-fuse",
+      "zoom_any"
+    ],
+    "open_controls_by_arm": {
+      "zoom": [
+        "C1",
+        "C2",
+        "C3"
+      ],
+      "M2T-S1": [
+        "R8"
+      ],
+      "M2T-Z": [
+        "C1",
+        "C2",
+        "C3"
+      ]
+    },
+    "open": "All require >=114/231 and registered paired lower bound >0 vs R8. Zoom and M2T-Z must exceed the best open control.",
+    "held": "Every open-passer runs held with its control. Each needs net >=6 and lower bound >0 vs R8.",
+    "selection": "Among held-passers maximize net, then minimize mean logical reader calls per held question, then prefer zoom, M2T-S1, M2T-Z in order.",
+    "protected": "Bind the one selected arm and its adapter digest (M2T) to both admissions and predictions. CG test net >=19 then LVBench net >=31, both lower bounds >0 vs R8. Single label read per protected stage. Stop at first miss. No replacement.",
+    "report": "Report all open and eligible held scores and explicitly mark skipped arms. Open and held are developmental. Winner held gain is selection-biased.",
+    "training": "Unconditionally continue nb-s42 on 2940 fit questions across 747 videos, 2 epochs, final weights. G-clue, G-S1, G-distractor, G-replay in hash-sort blocks of 735 using m2t42/epoch<e>/ with epochs 0 and 1. Zero positives fall back to OOF S1. One positive plus best remaining rank. Two ranks, 8 samples per rank per update, final 6 per rank averaged over actual examples. No validation.",
+    "readout": "M2T-S1 uses full-fit S1. M2T-Z uses frozen nb-s42 R8 leaders and zoom pair. Argmax of aligned rotation-mean log probabilities. Exploratory fusion uses equal log weights."
+  }
+}
